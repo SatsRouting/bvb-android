@@ -31,6 +31,9 @@ object ApiError {
 
     fun isUnauthorized(t: Throwable): Boolean = t is HttpException && t.code() == 401
 
+    /** HTTP status code for an HttpException, or null for non-HTTP errors. */
+    fun statusOf(t: Throwable): Int? = (t as? HttpException)?.code()
+
     private fun parseBody(body: String): String? {
         if (body.isEmpty()) return null
         if (body.startsWith("{")) {

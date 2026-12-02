@@ -31,6 +31,8 @@ import com.bvb.android.data.model.PricePreviewResponse
 import com.bvb.android.data.model.PushRegisterRequest
 import com.bvb.android.data.model.PushUnregisterRequest
 import com.bvb.android.data.model.RefundInvoiceRequest
+import com.bvb.android.data.model.RegistrationConfig
+import com.bvb.android.data.model.RegistrationTicket
 import com.bvb.android.data.model.SendMessageRequest
 import com.bvb.android.data.model.TelegramPreferencesRequest
 import com.bvb.android.data.model.TelegramStatus
@@ -79,6 +81,23 @@ interface ApiService {
         @Body body: CreateAvatarRequest,
         @Header("X-Turnstile-Token") turnstileToken: String? = null,
     ): CreateAvatarResponse
+
+    // --- Paid account creation (optional, backend-gated) ---
+    // Public: reports whether a registration payment is required and its fee.
+    @GET("api/avatar/registration-config")
+    suspend fun getRegistrationConfig(): RegistrationConfig
+
+    // Turnstile-guarded: issues a prepaid registration ticket + Lightning
+    // invoice. Returns 404 when the feature is disabled. No request body; the
+    // Turnstile token travels in the header, like login/createAvatar.
+    @POST("api/avatar/registration-invoice")
+    suspend fun createRegistrationInvoice(
+        @Header("X-Turnstile-Token") turnstileToken: String? = null,
+    ): RegistrationTicket
+
+    // Polls the ticket state (pending -> paid -> consumed, or expired).
+    @GET("api/avatar/registration-status/{id}")
+    suspend fun getRegistrationStatus(@Path("id") ticketId: String): RegistrationTicket
 
     // --- User ---
     @GET("api/user/profile")

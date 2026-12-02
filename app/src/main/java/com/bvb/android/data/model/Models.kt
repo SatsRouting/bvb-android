@@ -30,6 +30,29 @@ data class CreateAvatarRequest(
     val password: String,
     @SerialName("referral_code") val referralCode: String? = null,
     @SerialName("cf-turnstile-response") val turnstileToken: String? = null,
+    // Prepaid, single-use registration ticket. Required only when paid account
+    // creation is enabled on the backend; ignored on the free path.
+    @SerialName("ticket_id") val ticketId: String? = null,
+)
+
+// Tells the client whether paid account creation is active, so the UI can show
+// the payment step. Mirrors GET /api/avatar/registration-config.
+@Serializable
+data class RegistrationConfig(
+    @SerialName("payment_required") val paymentRequired: Boolean = false,
+    @SerialName("fee_sats") val feeSats: Long = 0,
+)
+
+// Client-facing view of a prepaid account-creation ticket and its Lightning
+// invoice. Never exposes the payment hash or the bound user id. Returned by
+// POST /api/avatar/registration-invoice and GET /api/avatar/registration-status/{id}.
+@Serializable
+data class RegistrationTicket(
+    @SerialName("ticket_id") val ticketId: String = "",
+    @SerialName("payment_request") val paymentRequest: String = "",
+    @SerialName("amount_sats") val amountSats: Long = 0,
+    val status: String = "",
+    @SerialName("expires_at") val expiresAt: String? = null,
 )
 
 @Serializable

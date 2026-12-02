@@ -46,14 +46,23 @@ import coil.compose.AsyncImage
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import android.content.Context
 import com.bvb.android.BuildConfig
 import com.bvb.android.ui.components.LoadingButton
 import com.bvb.android.core.network.ApiError
+import com.bvb.android.core.security.EncryptedPrefs
+import com.bvb.android.data.model.CreateAvatarResponse
+import com.bvb.android.data.model.RegistrationTicket
 import com.bvb.android.data.repository.AuthRepository
 import com.bvb.android.ui.components.ErrorBanner
+import com.bvb.android.ui.components.InvoiceSheet
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class CreateAvatarUiState(
@@ -61,15 +70,88 @@ data class CreateAvatarUiState(
     val error: String? = null,
     val avatarId: String? = null,
     val mnemonic: String? = null,
+    // --- Paid account creation (inert when paymentRequired is false) ---
+    val paymentRequired: Boolean = false,
+    val feeSats: Long = 0,
+    // Set while the payment step is showing the Lightning invoice.
+    val ticket: RegistrationTicket? = null,
+    val awaitingPayment: Boolean = false,
+    // Resumed an already-paid-but-not-consumed ticket: only the password is
+    // needed to finish (no new invoice, no Turnstile).
+    val resumePaid: Boolean = false,
 )
 
 @HiltViewModel
 class CreateAvatarViewModel @Inject constructor(
     private val authRepository: AuthRepository,
+    @ApplicationContext context: Context,
 ) : ViewModel() {
     val uiState = MutableStateFlow(CreateAvatarUiState())
 
-    fun create(password: String, confirm: String, turnstileToken: String?) {
+    // Persists the prepaid ticket id across app restarts (web parity with the
+    // localStorage handle), so a user who paid but closed the app before the
+    // avatar was created can resume and finish without paying twice.
+    private val prefs = EncryptedPrefs(context, "bvb_registration")
+
+    // Held in memory so the status-poll can finish creation with the password
+    // the user already typed (never persisted).
+    private var pendingPassword: String = ""
+    private var pollJob: Job? = null
+
+    init {
+        loadConfig()
+    }
+
+    private fun loadConfig() {
+        viewModelScope.launch {
+            try {
+                val cfg = authRepository.getRegistrationConfig()
+                uiState.value = uiState.value.copy(
+                    paymentRequired = cfg.paymentRequired,
+                    feeSats = cfg.feeSats,
+                )
+                if (cfg.paymentRequired) {
+                    val stored = prefs.getString(KEY_TICKET)
+                    if (!stored.isNullOrBlank() && stored != "undefined" && stored != "null") {
+                        resumeTicket(stored)
+                    } else if (!stored.isNullOrBlank()) {
+                        prefs.putString(KEY_TICKET, null)
+                    }
+                }
+            } catch (e: Exception) {
+                // On any error default to the free flow; the server still enforces
+                // whatever it is configured to, so this cannot bypass payment.
+                uiState.value = uiState.value.copy(paymentRequired = false)
+            }
+        }
+    }
+
+    private suspend fun resumeTicket(storedId: String) {
+        try {
+            val t = authRepository.getRegistrationStatus(storedId)
+            when (t.status) {
+                "pending" -> {
+                    uiState.value = uiState.value.copy(ticket = t, awaitingPayment = true)
+                    startPolling(t.ticketId)
+                }
+                "paid" -> {
+                    // Paid but not yet consumed: ask the password again and finish.
+                    uiState.value = uiState.value.copy(ticket = t, resumePaid = true, awaitingPayment = false)
+                }
+                else -> prefs.putString(KEY_TICKET, null) // consumed / expired / unknown
+            }
+        } catch (e: Exception) {
+            prefs.putString(KEY_TICKET, null)
+        }
+    }
+
+    /**
+     * Form submit. Free flow: create the avatar directly. Paid flow: create the
+     * Lightning invoice (Turnstile guards this call) and move to the payment
+     * step; the avatar is created later, once the invoice settles. When resuming
+     * an already-paid ticket, finish directly with that ticket.
+     */
+    fun submit(password: String, confirm: String, turnstileToken: String?) {
         if (password.length < 12) {
             uiState.value = uiState.value.copy(error = "Password must be at least 12 characters")
             return
@@ -78,19 +160,142 @@ class CreateAvatarViewModel @Inject constructor(
             uiState.value = uiState.value.copy(error = "Passwords do not match")
             return
         }
-        uiState.value = uiState.value.copy(loading = true, error = null)
+        pendingPassword = password
+        val state = uiState.value
+        uiState.value = state.copy(loading = true, error = null)
         viewModelScope.launch {
             try {
-                val resp = authRepository.createAvatar(password, "", turnstileToken)
-                uiState.value = uiState.value.copy(
-                    loading = false,
-                    avatarId = resp.user.avatarId,
-                    mnemonic = resp.mnemonic,
-                )
+                when {
+                    state.paymentRequired && state.resumePaid && state.ticket != null ->
+                        finishWithTicket(state.ticket.ticketId)
+
+                    state.paymentRequired -> {
+                        val t = authRepository.createRegistrationInvoice(turnstileToken)
+                        if (t.ticketId.isBlank() || t.paymentRequest.isBlank()) {
+                            uiState.value = uiState.value.copy(
+                                loading = false,
+                                error = "Could not start the payment. Please try again.",
+                            )
+                            return@launch
+                        }
+                        prefs.putString(KEY_TICKET, t.ticketId)
+                        uiState.value = uiState.value.copy(loading = false, ticket = t, awaitingPayment = true)
+                        startPolling(t.ticketId)
+                    }
+
+                    else -> {
+                        val resp = authRepository.createAvatar(password, "", turnstileToken)
+                        onCreated(resp)
+                    }
+                }
             } catch (e: Exception) {
                 uiState.value = uiState.value.copy(loading = false, error = ApiError.messageOf(e))
             }
         }
+    }
+
+    // Creates the avatar with an already-paid ticket. No Turnstile: the backend
+    // skips it for the create call in paid mode (the paid ticket is the proof).
+    private suspend fun finishWithTicket(ticketId: String) {
+        val resp = authRepository.createAvatar(pendingPassword, "", null, ticketId)
+        prefs.putString(KEY_TICKET, null)
+        onCreated(resp)
+    }
+
+    private fun onCreated(resp: CreateAvatarResponse) {
+        pollJob?.cancel()
+        uiState.value = uiState.value.copy(
+            loading = false,
+            avatarId = resp.user.avatarId,
+            mnemonic = resp.mnemonic,
+            ticket = null,
+            awaitingPayment = false,
+            resumePaid = false,
+        )
+    }
+
+    private fun startPolling(ticketId: String) {
+        pollJob?.cancel()
+        pollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(POLL_INTERVAL_MS)
+                try {
+                    val t = authRepository.getRegistrationStatus(ticketId)
+                    when (t.status) {
+                        "paid" -> {
+                            uiState.value = uiState.value.copy(loading = true)
+                            try {
+                                finishWithTicket(ticketId)
+                            } catch (e: Exception) {
+                                uiState.value = uiState.value.copy(loading = false, error = ApiError.messageOf(e))
+                            }
+                            return@launch
+                        }
+                        "consumed" -> {
+                            prefs.putString(KEY_TICKET, null)
+                            return@launch
+                        }
+                        // "pending"/"expired": keep polling; the countdown in the
+                        // invoice UI surfaces expiry and the user can start over.
+                    }
+                } catch (e: Exception) {
+                    if (ApiError.statusOf(e) == 404) {
+                        prefs.putString(KEY_TICKET, null)
+                        return@launch
+                    }
+                    // transient error: retried on the next tick
+                }
+            }
+        }
+    }
+
+    /**
+     * Cancel the payment step. Safety net mirroring the web: re-check the ticket
+     * before discarding it, because the user may have paid moments earlier (or a
+     * grace-window payment may have landed). A paid ticket is finished instead of
+     * thrown away; only genuinely unpaid tickets are dropped.
+     */
+    fun cancelPayment() {
+        if (uiState.value.loading) return
+        val current = uiState.value.ticket
+        if (current == null) {
+            resetToForm()
+            return
+        }
+        uiState.value = uiState.value.copy(loading = true)
+        viewModelScope.launch {
+            var status: String? = null
+            try {
+                status = authRepository.getRegistrationStatus(current.ticketId).status
+            } catch (e: Exception) {
+                // Status check failed: treat as unpaid and fall through to cancel.
+            }
+            if (status == "paid") {
+                try {
+                    finishWithTicket(current.ticketId)
+                } catch (e: Exception) {
+                    uiState.value = uiState.value.copy(loading = false, error = ApiError.messageOf(e))
+                }
+                return@launch
+            }
+            prefs.putString(KEY_TICKET, null)
+            resetToForm()
+        }
+    }
+
+    private fun resetToForm() {
+        pollJob?.cancel()
+        uiState.value = uiState.value.copy(
+            loading = false,
+            ticket = null,
+            awaitingPayment = false,
+            resumePaid = false,
+        )
+    }
+
+    private companion object {
+        const val KEY_TICKET = "registration_ticket_id"
+        const val POLL_INTERVAL_MS = 4000L
     }
 }
 
@@ -236,10 +441,25 @@ fun CreateAvatarScreen(
         Text("Create avatar", style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.height(8.dp))
         Text(
-            "No email, no phone. You get a random avatar identity and a self-custodial Bitcoin & Liquid wallet. Choose a strong password: it protects your wallet keys.",
+            if (state.resumePaid) {
+                "Payment received. Enter your password to finish creating your avatar."
+            } else {
+                "No email, no phone. You get a random avatar identity and a self-custodial Bitcoin & Liquid wallet. Choose a strong password: it protects your wallet keys."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        if (state.paymentRequired && !state.resumePaid && state.feeSats > 0) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Account creation fee: ${state.feeSats} sats (one-time, non-refundable)",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+
         Spacer(Modifier.height(24.dp))
 
         state.error?.let {
@@ -271,7 +491,11 @@ fun CreateAvatarScreen(
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         )
 
-        if (BuildConfig.TURNSTILE_SITE_KEY.isNotEmpty()) {
+        // Turnstile proves a human when creating the invoice (paid) or the avatar
+        // (free). It is NOT shown when resuming an already-paid ticket: the paid
+        // ticket is the anti-bot proof and the backend skips Turnstile there.
+        val showTurnstile = BuildConfig.TURNSTILE_SITE_KEY.isNotEmpty() && !state.resumePaid
+        if (showTurnstile) {
             Spacer(Modifier.height(16.dp))
             TurnstileWebView(
                 siteKey = BuildConfig.TURNSTILE_SITE_KEY,
@@ -280,12 +504,34 @@ fun CreateAvatarScreen(
             )
         }
 
+        val buttonLabel = when {
+            state.paymentRequired && !state.resumePaid -> "Continue to payment"
+            else -> "Create avatar"
+        }
+
         Spacer(Modifier.height(24.dp))
         LoadingButton(
-            onClick = { viewModel.create(password, confirm, turnstileToken) },
+            onClick = { viewModel.submit(password, confirm, turnstileToken) },
             loading = state.loading,
-            enabled = BuildConfig.TURNSTILE_SITE_KEY.isEmpty() || turnstileToken != null,
+            enabled = !showTurnstile || turnstileToken != null,
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Create avatar") }
+        ) { Text(buttonLabel) }
+    }
+
+    // Paid flow: once an invoice is issued, show it in a bottom sheet and wait
+    // for settlement. The status poll in the ViewModel auto-creates the avatar
+    // (then the mnemonic dialog above appears). Dismiss/Cancel re-checks the
+    // ticket so a just-paid invoice is never discarded.
+    if (state.awaitingPayment && state.ticket != null) {
+        val ticket = state.ticket!!
+        InvoiceSheet(
+            title = "Account registration",
+            bolt11 = ticket.paymentRequest,
+            amountSat = ticket.amountSats,
+            expiresAt = ticket.expiresAt,
+            onDismiss = { viewModel.cancelPayment() },
+            dismissLabel = "Cancel",
+            statusText = if (state.loading) "Creating your avatar…" else "Waiting for payment…",
+        )
     }
 }

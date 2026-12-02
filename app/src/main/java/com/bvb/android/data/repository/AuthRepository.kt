@@ -7,6 +7,8 @@ import com.bvb.android.data.model.CreateAvatarRequest
 import com.bvb.android.data.model.CreateAvatarResponse
 import com.bvb.android.data.model.LoginRequest
 import com.bvb.android.data.model.PasswordRequest
+import com.bvb.android.data.model.RegistrationConfig
+import com.bvb.android.data.model.RegistrationTicket
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -39,8 +41,26 @@ class AuthRepository @Inject constructor(
         return LoginResult(migratedMnemonic = resp.mnemonic.takeIf { resp.walletMigrated })
     }
 
-    suspend fun createAvatar(password: String, referralCode: String?, turnstileToken: String?): CreateAvatarResponse =
-        api.createAvatar(CreateAvatarRequest(password, referralCode?.ifBlank { null }, turnstileToken), turnstileToken)
+    suspend fun createAvatar(
+        password: String,
+        referralCode: String?,
+        turnstileToken: String?,
+        ticketId: String? = null,
+    ): CreateAvatarResponse =
+        api.createAvatar(
+            CreateAvatarRequest(password, referralCode?.ifBlank { null }, turnstileToken, ticketId),
+            turnstileToken,
+        )
+
+    // --- Paid account creation (optional, backend-gated) ---
+
+    suspend fun getRegistrationConfig(): RegistrationConfig = api.getRegistrationConfig()
+
+    suspend fun createRegistrationInvoice(turnstileToken: String?): RegistrationTicket =
+        api.createRegistrationInvoice(turnstileToken)
+
+    suspend fun getRegistrationStatus(ticketId: String): RegistrationTicket =
+        api.getRegistrationStatus(ticketId)
 
     /**
      * Re-fetches and unlocks the PGP keys with the account password. Needed
